@@ -1,0 +1,361 @@
+//@version=6
+strategy("V-Bottom Shockwave v1.0", overlay=true, max_bars_back=500,
+         initial_capital         = 10000,
+         default_qty_type        = strategy.percent_of_equity,
+         default_qty_value       = 10,
+         commission_type         = strategy.commission.percent,
+         commission_value        = 0.05,
+         slippage                = 2,
+         process_orders_on_close = true,
+         margin_long             = 100,
+         margin_short            = 100)
+
+// ═══════════════════════════════════════════════════════════════════
+// V-BOTTOM SHOCKWAVE STRATEGY
+// Pattern: Sharp V-bottom → Consolidation under SMA cloud →
+//          Cloud compression → Breakout & cloud flip → Rally to mean
+//
+// Uses KGC2 cloud: SMA 50 / SMA 100 with green/red fill
+// State machine: SCANNING → V_DETECTED → CONSOLIDATING → READY → IN_TRADE
+// ═══════════════════════════════════════════════════════════════════
+
+// ───────────────────────────────────────────────────────────────────
+// INPUTS — KGC2 CLOUD (SMA 50 / SMA 100)
+// ───────────────────────────────────────────────────────────────────
+short_len = input.int(50,  "Short SMA (KGC2)",  group="☁️ Cloud", minval=1)
+long_len  = input.int(100, "Long SMA (KGC2)",   group="☁️ Cloud", minval=1)
+sma200_len = input.int(200, "Mean Target SMA",   group="☁️ Cloud", minval=1)
+
+// ───────────────────────────────────────────────────────────────────
+// INPUTS — V-BOTTOM DETECTION
+// ───────────────────────────────────────────────────────────────────
+v_drop_pct     = input.float(15.0, "Min Drop % for V-Bottom",       group="🔻 V-Bottom", step=1.0, tooltip="Price must fall at least this % from recent swing high")
+v_drop_bars    = input.int(30,     "Max Bars for Drop",             group="🔻 V-Bottom", minval=5, tooltip="The drop must happen within this many bars")
+v_bounce_pct   = input.float(8.0,  "Min Bounce % from Low",        group="🔻 V-Bottom", step=1.0, tooltip="Price must recover at least this % from the V low")
+v_bounce_bars  = input.int(15,     "Max Bars for Bounce",           group="🔻 V-Bottom", minval=3, tooltip="The bounce must happen within this many bars")
+v_symmetry     = input.float(0.3,  "Min Symmetry Ratio",           group="🔻 V-Bottom", step=0.05, tooltip="Bounce speed must be at least this fraction of drop speed. Lower = more lenient")
+
+// ───────────────────────────────────────────────────────────────────
+// INPUTS — CONSOLIDATION / SHOCKWAVE
+// ───────────────────────────────────────────────────────────────────
+consol_min_bars   = input.int(10,    "Min Consolidation Bars",      group="〰️ Consolidation", minval=3)
+consol_max_bars   = input.int(80,    "Max Consolidation Bars",      group="〰️ Consolidation", minval=20, tooltip="Pattern expires if consolidation lasts too long")
+cloud_compress_pct = input.float(3.0, "Cloud Compression Threshold %", group="〰️ Consolidation", step=0.5, tooltip="SMA gap must narrow to within this % of price for 'compressed'")
+atr_decline_pct   = input.float(20.0, "ATR Decline % (from V peak)", group="〰️ Consolidation", step=5.0, tooltip="ATR must drop this much from the V-bottom peak to confirm compression")
+
+// ───────────────────────────────────────────────────────────────────
+// INPUTS — BREAKOUT ENTRY
+// ───────────────────────────────────────────────────────────────────
+entry_mode = input.string("Early (SMA50 reclaim)", "Entry Timing", 
+             options=["Early (SMA50 reclaim)", "Confirmed (Cloud flip)", "Aggressive (Consolidation hold)"],
+             group="🎯 Entry", tooltip="Early: enter when price reclaims SMA50. Confirmed: wait for SMA50>SMA100 cross. Aggressive: enter during consolidation if structure holds.")
+vol_confirm = input.bool(true, "Require Volume Confirmation", group="🎯 Entry")
+vol_mult    = input.float(1.2, "Volume Multiplier",           group="🎯 Entry", step=0.1)
+
+// ───────────────────────────────────────────────────────────────────
+// INPUTS — RISK MANAGEMENT
+// ───────────────────────────────────────────────────────────────────
+sl_mode = input.string("Below Consolidation Low", "Stop Loss Mode",
+          options=["Below Consolidation Low", "Below V-Bottom Low", "ATR-Based"],
+          group="🛡️ Risk")
+sl_atr_mult = input.float(2.0, "ATR Stop Multiplier", group="🛡️ Risk", step=0.5)
+tp_mode = input.string("SMA 200 Mean", "Take Profit Target",
+          options=["SMA 200 Mean", "Measured Move", "R:R Ratio"],
+          group="🛡️ Risk")
+tp_rr = input.float(3.0, "R:R Ratio (if selected)", group="🛡️ Risk", step=0.5)
+
+// ───────────────────────────────────────────────────────────────────
+// INPUTS — DISPLAY
+// ───────────────────────────────────────────────────────────────────
+show_cloud   = input.bool(true, "Show SMA Cloud",      group="🎨 Display")
+show_states  = input.bool(true, "Show State Labels",    group="🎨 Display")
+show_levels  = input.bool(true, "Show Entry/SL/TP",     group="🎨 Display")
+show_table   = input.bool(true, "Show Status Table",    group="🎨 Display")
+
+// ═══════════════════════════════════════════════════════════════════
+// CORE CALCULATIONS
+// ═══════════════════════════════════════════════════════════════════
+sma_short = ta.sma(close, short_len)
+sma_long  = ta.sma(close, long_len)
+sma_200   = ta.sma(close, sma200_len)
+atr_val   = ta.atr(14)
+avg_vol   = ta.sma(volume, 20)
+
+// Cloud state
+cloud_bull = sma_short > sma_long
+cloud_bear = sma_short < sma_long
+cloud_gap  = math.abs(sma_short - sma_long)
+cloud_gap_pct = cloud_gap / close * 100
+
+// Cloud compression: gap narrowing over time
+cloud_gap_prev10 = math.abs(ta.sma(close, short_len)[10] - ta.sma(close, long_len)[10])
+cloud_compressing = cloud_gap < cloud_gap_prev10 * 0.7  // gap shrunk by 30%+
+
+// SMA slopes
+sma_short_slope = sma_short - sma_short[5]
+sma_long_slope  = sma_long  - sma_long[5]
+sma_short_flattening = math.abs(sma_short_slope) < math.abs(sma_short_slope[10]) * 0.5
+
+// Price relative to cloud
+price_below_cloud = close < math.min(sma_short, sma_long)
+price_in_cloud    = close >= math.min(sma_short, sma_long) and close <= math.max(sma_short, sma_long)
+price_above_cloud = close > math.max(sma_short, sma_long)
+
+// Swing high/low tracking
+swing_hi_20 = ta.highest(high, v_drop_bars)
+swing_lo_20 = ta.lowest(low, v_drop_bars)
+
+// ═══════════════════════════════════════════════════════════════════
+// STATE MACHINE
+// ═══════════════════════════════════════════════════════════════════
+// States: 0=SCANNING, 1=V_DETECTED, 2=CONSOLIDATING, 3=READY, 4=IN_TRADE
+
+var int   state = 0
+var float v_low = na           // V-bottom low price
+var int   v_low_bar = na       // Bar index of V-bottom low
+var float v_high_before = na   // Swing high before the drop
+var float consol_low = na      // Consolidation range low
+var float consol_high = na     // Consolidation range high
+var int   consol_start = na    // Bar where consolidation started
+var float atr_at_v = na        // ATR at the V-bottom (peak volatility)
+var float entry_price = na
+var float stop_price = na
+var float target_price = na
+
+bars_since_v = bar_index - nz(v_low_bar, bar_index)
+bars_in_consol = bar_index - nz(consol_start, bar_index)
+
+// ─── STATE 0: SCANNING — looking for V-bottom ─────────────────────
+if state == 0
+    // Check for steep drop: price fell v_drop_pct% from recent high within v_drop_bars
+    recent_high = ta.highest(high, v_drop_bars)
+    drop_pct = (recent_high - low) / recent_high * 100
+    
+    if drop_pct >= v_drop_pct and cloud_bear
+        // Mark potential V-bottom
+        v_low := low
+        v_low_bar := bar_index
+        v_high_before := recent_high
+        atr_at_v := atr_val
+        state := 1
+
+// ─── STATE 1: V_DETECTED — watching for bounce confirmation ───────
+if state == 1
+    // Check if price has bounced enough from the V-low
+    bounce_pct = (close - v_low) / v_low * 100
+    bars_since_low = bar_index - v_low_bar
+    
+    // Update V-low if we make a new low (the V hasn't bottomed yet)
+    if low < v_low
+        v_low := low
+        v_low_bar := bar_index
+    
+    // Bounce confirmed
+    if bounce_pct >= v_bounce_pct and bars_since_low <= v_bounce_bars and bars_since_low >= 2
+        // Check symmetry: bounce speed vs drop speed
+        drop_speed = (v_high_before - v_low) / v_drop_bars
+        bounce_speed = (close - v_low) / bars_since_low
+        
+        if bounce_speed >= drop_speed * v_symmetry
+            consol_start := bar_index
+            consol_low := v_low
+            consol_high := close
+            state := 2
+    
+    // Timeout — if no bounce after too many bars, reset
+    if bars_since_low > v_bounce_bars * 2
+        state := 0
+
+// ─── STATE 2: CONSOLIDATING — waiting for compression ─────────────
+if state == 2
+    // Track consolidation range
+    if low < consol_low
+        consol_low := low
+    if high > consol_high
+        consol_high := high
+    
+    // Check for compression signals
+    atr_declined = atr_val < atr_at_v * (1.0 - atr_decline_pct / 100.0)
+    cloud_narrow = cloud_gap_pct < cloud_compress_pct
+    min_bars_met = bars_in_consol >= consol_min_bars
+    
+    // Transition to READY when consolidation is mature
+    if min_bars_met and (cloud_narrow or cloud_compressing) and atr_declined
+        state := 3
+    
+    // Also transition to READY if SMA50 is clearly flattening/turning up
+    if min_bars_met and sma_short_flattening and sma_short_slope > 0 and close > sma_short
+        state := 3
+    
+    // Timeout — pattern expired
+    if bars_in_consol > consol_max_bars
+        state := 0
+    
+    // Invalidation — new low significantly below V-bottom
+    if low < v_low * 0.95
+        state := 0
+
+// ─── STATE 3: READY — waiting for entry trigger ───────────────────
+if state == 3
+    vol_ok = not vol_confirm or volume > avg_vol * vol_mult
+    
+    trigger = false
+    
+    if entry_mode == "Aggressive (Consolidation hold)"
+        // Enter now — consolidation is mature, we're betting on the breakout
+        trigger := close > sma_short or close > consol_high * 0.98
+    
+    if entry_mode == "Early (SMA50 reclaim)"
+        // Enter when price closes above SMA 50
+        trigger := close > sma_short and close > close[1]
+    
+    if entry_mode == "Confirmed (Cloud flip)"
+        // Wait for the golden cross: SMA 50 > SMA 100
+        trigger := cloud_bull and close > sma_long
+    
+    if trigger and vol_ok
+        // Calculate stop loss
+        if sl_mode == "Below Consolidation Low"
+            stop_price := consol_low * 0.99
+        else if sl_mode == "Below V-Bottom Low"
+            stop_price := v_low * 0.99
+        else
+            stop_price := close - atr_val * sl_atr_mult
+        
+        // Calculate take profit
+        if tp_mode == "SMA 200 Mean"
+            target_price := sma_200
+        else if tp_mode == "Measured Move"
+            v_depth = v_high_before - v_low
+            target_price := close + v_depth
+        else
+            risk = close - stop_price
+            target_price := close + risk * tp_rr
+        
+        // Only enter if target is above current price (meaningful upside)
+        if target_price > close * 1.03
+            entry_price := close
+            strategy.entry("VBottom Long", strategy.long)
+            strategy.exit("Exit", "VBottom Long", stop=stop_price, limit=target_price)
+            state := 4
+    
+    // Timeout
+    if bars_in_consol > consol_max_bars
+        state := 0
+    
+    // Invalidation
+    if low < v_low * 0.95
+        state := 0
+
+// ─── STATE 4: IN_TRADE — managing position ────────────────────────
+if state == 4
+    // Check if position was closed by stop/target
+    if strategy.position_size == 0
+        state := 0
+        v_low := na
+        v_low_bar := na
+        consol_start := na
+    
+    // Trail stop: if cloud flips bullish, tighten stop to below SMA 50
+    if cloud_bull and strategy.position_size > 0
+        new_stop = sma_short - atr_val * 0.5
+        if new_stop > stop_price
+            stop_price := new_stop
+            strategy.exit("Exit", "VBottom Long", stop=stop_price, limit=target_price)
+
+// ═══════════════════════════════════════════════════════════════════
+// PLOTS — KGC2 CLOUD
+// ═══════════════════════════════════════════════════════════════════
+p_short = plot(show_cloud ? sma_short : na, "SMA Short", color=cloud_bull ? color.green : color.red, linewidth=2)
+p_long  = plot(show_cloud ? sma_long  : na, "SMA Long",  color=cloud_bull ? color.green : color.red, linewidth=2)
+fill(p_short, p_long, color=cloud_bull ? color.new(color.green, 80) : color.new(color.red, 80), title="Cloud Fill")
+
+plot(sma_200, "SMA 200 (Target)", color=color.new(color.white, 50), linewidth=1, style=plot.style_circles)
+
+// ═══════════════════════════════════════════════════════════════════
+// SIGNAL MARKERS
+// ═══════════════════════════════════════════════════════════════════
+// V-bottom detected
+plotshape(state[1] == 0 and state == 1, "V-Bottom Detected", shape.xcross, location.belowbar, color.new(color.yellow, 0), size=size.small)
+
+// Consolidation confirmed
+plotshape(state[1] == 1 and state == 2, "Consolidation Start", shape.circle, location.belowbar, color.new(color.orange, 0), size=size.tiny)
+
+// Ready for breakout
+plotshape(state[1] == 2 and state == 3, "Ready", shape.diamond, location.belowbar, color.new(color.aqua, 0), size=size.small)
+
+// Entry triggered
+plotshape(state[1] == 3 and state == 4, "Entry", shape.triangleup, location.belowbar, color.new(color.green, 0), size=size.large)
+
+// Cloud flip while in trade (bullish confirmation)
+plotshape(state == 4 and cloud_bull and not cloud_bull[1], "Cloud Flip", shape.flag, location.abovebar, color.new(color.lime, 0), size=size.small)
+
+// ═══════════════════════════════════════════════════════════════════
+// SUPPORT/RESISTANCE LINES
+// ═══════════════════════════════════════════════════════════════════
+plot(show_levels and state >= 2 and state <= 3 ? consol_low : na, "Consolidation Low", color=color.new(color.red, 30), linewidth=1, style=plot.style_linebr)
+plot(show_levels and state >= 2 and state <= 3 ? consol_high : na, "Consolidation High", color=color.new(color.green, 30), linewidth=1, style=plot.style_linebr)
+plot(show_levels and state == 4 ? stop_price : na, "Stop Loss", color=color.new(color.red, 0), linewidth=1, style=plot.style_linebr)
+plot(show_levels and state == 4 ? target_price : na, "Target", color=color.new(color.lime, 0), linewidth=1, style=plot.style_linebr)
+
+// ═══════════════════════════════════════════════════════════════════
+// STATUS TABLE
+// ═══════════════════════════════════════════════════════════════════
+state_name(s) =>
+    s == 0 ? "SCANNING" : s == 1 ? "V-BOTTOM DETECTED" : s == 2 ? "CONSOLIDATING" : s == 3 ? "⚡ READY" : s == 4 ? "🟢 IN TRADE" : "?"
+
+state_color(s) =>
+    s == 0 ? color.gray : s == 1 ? color.yellow : s == 2 ? color.orange : s == 3 ? color.aqua : s == 4 ? color.green : color.gray
+
+if show_table and barstate.islast
+    var table t = table.new(position.top_right, 2, 10, bgcolor=color.new(color.black, 75), border_color=color.new(color.gray, 60), border_width=1)
+
+    hdr = color.new(color.navy, 25)
+
+    table.cell(t, 0, 0, "V-Bottom Shockwave", text_color=color.white, text_size=size.small, bgcolor=hdr)
+    table.cell(t, 1, 0, "v1.0",               text_color=color.gray,  text_size=size.tiny,  bgcolor=hdr)
+
+    table.cell(t, 0, 1, "State",        text_color=color.silver, text_size=size.tiny)
+    table.cell(t, 1, 1, state_name(state), text_color=state_color(state), text_size=size.tiny)
+
+    table.cell(t, 0, 2, "Cloud",        text_color=color.silver, text_size=size.tiny)
+    table.cell(t, 1, 2, cloud_bull ? "🟢 BULL" : "🔴 BEAR", text_color=cloud_bull ? color.green : color.red, text_size=size.tiny)
+
+    table.cell(t, 0, 3, "Cloud Gap",    text_color=color.silver, text_size=size.tiny)
+    table.cell(t, 1, 3, str.tostring(cloud_gap_pct, "#.1") + "%", text_color=cloud_gap_pct < cloud_compress_pct ? color.aqua : color.orange, text_size=size.tiny)
+
+    table.cell(t, 0, 4, "ATR",          text_color=color.silver, text_size=size.tiny)
+    table.cell(t, 1, 4, str.tostring(atr_val, "#.2"), text_color=color.silver, text_size=size.tiny)
+
+    table.cell(t, 0, 5, "V-Low",        text_color=color.silver, text_size=size.tiny)
+    table.cell(t, 1, 5, na(v_low) ? "—" : str.tostring(v_low, "#.2"), text_color=color.yellow, text_size=size.tiny)
+
+    dist_to_mean = sma_200 > close ? (sma_200 - close) / close * 100 : 0.0
+    table.cell(t, 0, 6, "Dist to Mean", text_color=color.silver, text_size=size.tiny)
+    table.cell(t, 1, 6, str.tostring(dist_to_mean, "#.1") + "%", text_color=dist_to_mean > 10 ? color.green : color.orange, text_size=size.tiny)
+
+    if state >= 2
+        table.cell(t, 0, 7, "Consol Bars", text_color=color.silver, text_size=size.tiny)
+        table.cell(t, 1, 7, str.tostring(bars_in_consol), text_color=color.silver, text_size=size.tiny)
+
+    if state == 4
+        pnl = (close - entry_price) / entry_price * 100
+        table.cell(t, 0, 8, "Entry",    text_color=color.silver, text_size=size.tiny)
+        table.cell(t, 1, 8, str.tostring(entry_price, "#.2"), text_color=color.white, text_size=size.tiny)
+        table.cell(t, 0, 9, "P&L",      text_color=color.silver, text_size=size.tiny)
+        table.cell(t, 1, 9, str.tostring(pnl, "#.1") + "%", text_color=pnl >= 0 ? color.green : color.red, text_size=size.tiny)
+
+// ═══════════════════════════════════════════════════════════════════
+// ALERTS
+// ═══════════════════════════════════════════════════════════════════
+if state[1] == 0 and state == 1
+    alert('{"pattern":"v_bottom_shockwave","phase":"v_detected","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + ',"v_low":' + str.tostring(v_low) + '}', alert.freq_once_per_bar)
+
+if state[1] == 1 and state == 2
+    alert('{"pattern":"v_bottom_shockwave","phase":"consolidating","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + '}', alert.freq_once_per_bar)
+
+if state[1] == 2 and state == 3
+    alert('{"pattern":"v_bottom_shockwave","phase":"ready","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + ',"cloud_gap_pct":' + str.tostring(cloud_gap_pct) + '}', alert.freq_once_per_bar)
+
+if state[1] == 3 and state == 4
+    alert('{"pattern":"v_bottom_shockwave","phase":"entry","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + ',"stop":' + str.tostring(stop_price) + ',"target":' + str.tostring(target_price) + '}', alert.freq_once_per_bar)

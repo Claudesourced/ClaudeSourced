@@ -100,6 +100,8 @@ _DEFAULT_STRATEGY_META: list[tuple] = [
      ["ema20", "sma50", "sma200"],                                                          True),
     ("VIX Spike Warning [Indicator]",      "vix_spike_warning_v1.pine",     "—",                 "—",            "1D",
      ["vwap"],                                                                              True),
+    ("V-Bottom Shockwave v1 (Daily)",     "v_bottom_shockwave_v1.pine",    "—",                 "State Machine", "1D",
+     ["sma50", "sma100", "sma200", "atr", "volume"],                                        False),
 ]
 
 
